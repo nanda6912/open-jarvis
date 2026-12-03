@@ -230,3 +230,66 @@ class TestKeywordProvenance:
         text = "\n".join(r.getMessage() for r in caplog.records)
         assert "variants=5" in text
         assert "sha256=" in text
+
+
+class CountingEngine(FrameEngine):
+    """FrameEngine that counts stream resets."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+
+class TestStreamResetPerWindow:
+    """V11: the live KWS stream is refreshed at each activity-window
+    open so sherpa-onnx decode alignment cannot sit in a dead zone
+    accumulated since boot."""
+
+    def test_reset_once_per_window_open(self):
+        capture, sd = _make_capture()
+        engine = CountingEngine(detect_after=10**9)
+        svc = WakeWordDetectionService(
+            capture, engine, threshold=0.5
+        )
+        svc._activity_hangover = 0.3
+        svc.start()
+        capture.start()
+        try:
+            # Ambient silence, then the first speech burst opens
+            # window 1 -> exactly one reset.
+            _feed(sd, rms=0.0005, n=2)
+            _feed(sd, rms=0.03, n=3)
+            deadline = time.time() + 3
+            while engine.resets < 1 and time.time() < deadline:
+                _feed(sd, rms=0.03)
+                time.sleep(0.05)
+            assert engine.resets == 1
+            assert svc._activity_open is True
+
+            # More speech inside the SAME window must not reset again.
+            _feed(sd, rms=0.03, n=3)
+            time.sleep(0.4)
+            _feed(sd, rms=0.03)
+            time.sleep(0.4)
+            assert engine.resets == 1
+
+            # Silence beyond the hangover closes the window.
+            deadline = time.time() + 5
+            while svc._activity_open and time.time() < deadline:
+                _feed(sd, rms=0.0005)
+                time.sleep(0.05)
+            assert svc._activity_open is False
+
+            # A second utterance opens window 2 -> second reset.
+            _feed(sd, rms=0.03, n=2)
+            deadline = time.time() + 3
+            while engine.resets < 2 and time.time() < deadline:
+                _feed(sd, rms=0.03)
+                time.sleep(0.05)
+            assert engine.resets == 2
+        finally:
+            svc.stop()
+            capture.stop()

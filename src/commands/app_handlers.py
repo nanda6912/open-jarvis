@@ -37,6 +37,7 @@ class _Svc:
         notifier=None,
         power_ops=None,
         desktop=None,
+        browser=None,
     ):
         self.discovery = discovery
         self.launcher = launcher
@@ -53,6 +54,7 @@ class _Svc:
         self.notifier = notifier
         self.power_ops = power_ops
         self.desktop = desktop
+        self.browser = browser
 
 
 def _app_name(entities: dict) -> str:
@@ -757,6 +759,11 @@ class SearchWebHandler:
     permission = PERMISSION_SYSTEM
     executable = True
 
+    def __init__(self, browser=None) -> None:
+        # Optional BrowserController: when present, searches open in a
+        # new Chrome tab; otherwise the OS default browser is used.
+        self._browser = browser
+
     _HOME = {
         "youtube": "https://www.youtube.com/",
         "google": "https://www.google.com/",
@@ -785,6 +792,30 @@ class SearchWebHandler:
         else:
             url = self._SEARCH[engine].format(
                 q=urllib.parse.quote_plus(query)
+            )
+        # Prefer Chrome's native new-tab path when a browser service is
+        # wired; it preserves the active tab and reuses a running
+        # instance. Fall back to the OS default browser on failure.
+        if self._browser is not None:
+            try:
+                ok, detail = self._browser.open_url(url, new_tab=True)
+            except Exception:  # noqa: BLE001
+                logger.exception("Browser-service open failed")
+                ok, detail = False, "browser_error"
+            if ok:
+                label = engine if engine != "web" else "the web"
+                message = (
+                    f"Searching {label} for {query}."
+                    if query else f"Opening {label}."
+                )
+                return CommandResult(
+                    self.intent_name, True, message=message,
+                    data={"url": url, "query": query, "engine": engine},
+                    executed=True,
+                )
+            logger.info(
+                "Browser-service open failed (%s); using default "
+                "browser", detail,
             )
         try:
             opened = webbrowser.open(url, new=2)
@@ -895,7 +926,14 @@ def create_app_registry(svc: _Svc):
     registry.register("LIST_INSTALLED_APPLICATIONS", ListInstalledHandler(svc))
     registry.register("REFRESH_APPLICATIONS", RefreshAppsHandler(svc))
     registry.register("RECENT_APPLICATIONS", RecentAppsHandler(svc))
-    registry.register("SEARCH_WEB", SearchWebHandler())
+    registry.register(
+        "SEARCH_WEB", SearchWebHandler(getattr(svc, "browser", None))
+    )
+    # Chrome browser/tab management (voice-controlled browser commands).
+    from src.commands.browser_handlers import create_browser_handlers
+
+    for name, handler in create_browser_handlers(svc).items():
+        registry.register(name, handler)
     # Milestone 1: power management + desktop/window controls. Handlers
     # degrade to honest failures when their services are not injected.
     from src.commands.system_control_handlers import (

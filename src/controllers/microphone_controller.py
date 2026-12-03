@@ -553,6 +553,14 @@ class MicrophoneController:
                         "(generation=%d): retiring worker(s) still "
                         "alive; watchdog will retry", generation,
                     )
+            # V11: drop the session audio still held by the bounded
+            # handoff ring. It is only appended while capture is
+            # unpaused, and the gate is still closed here — clearing
+            # now guarantees the next wake->STT handoff can only ever
+            # contain fresh standby audio.
+            clear_handoff = getattr(self._capture, "clear_handoff_audio", None)
+            if clear_handoff is not None:
+                clear_handoff()
             # Re-open the gate only after the detector exists: frames
             # captured from here on are fresh standby audio.
             resume = getattr(self._capture, "resume", None)

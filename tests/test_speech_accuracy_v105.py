@@ -40,7 +40,7 @@ def test_app_commands(parser, text, expected, frag):
 
 
 FOLDER_FILE_CASES = [
-    ("Open Downloads", "OPEN_FOLDER", "downloads"),
+    ("Open Downloads", "OPEN_WEBSITE", "downloads"),
     ("Open Desktop folder", "OPEN_FOLDER", "desktop"),
     ("Open Jarvis folder", "OPEN_FOLDER", "jarvis"),
     ("Search resume files", "SEARCH_FILES", "resume"),

@@ -529,18 +529,46 @@ class VoiceSessionController:
                 self._current_interaction["activated_monotonic"] = (
                     time.monotonic()
                 )
+            prime_audio = None
             if self._mic is not None:
                 try:
                     # Stop wake-word inference but keep the frame queue
                     # flowing: the STT service consumes the same queue.
                     self._mic.suspend_detection()
-                    self._mic.capture.resume()
-                    flush = getattr(self._mic.capture, "flush", None)
+                    cap = getattr(self._mic, "capture", None)
+                    pause = getattr(cap, "pause", None)
+                    if pause is not None:
+                        pause()
+                    flush = getattr(cap, "flush", None)
                     if flush is not None:
                         flush()
+                    # V11: the queue flush discards frames captured
+                    # between wake detection and STT start — including
+                    # a command spoken immediately after the wake
+                    # phrase. The capture ring retains that audio;
+                    # seed STT with its final speech region so nothing
+                    # is lost and nothing is duplicated (the queue was
+                    # just emptied while the gate was closed).
+                    handoff = getattr(cap, "handoff_audio", None)
+                    if callable(handoff):
+                        try:
+                            prime_audio = handoff()
+                        except Exception:  # noqa: BLE001
+                            logger.debug(
+                                "Handoff audio snapshot failed",
+                                exc_info=True,
+                            )
+                            prime_audio = None
+                    resume = getattr(cap, "resume", None)
+                    if resume is not None:
+                        resume()
                 except Exception:  # noqa: BLE001
                     logger.exception("Failed to hand off microphone to STT")
-            self._stt.start()
+            try:
+                self._stt.start(prime_audio=prime_audio)
+            except TypeError:
+                # STT doubles predating the V11 handoff parameter.
+                self._stt.start()
             if self._ack_mode == "silent":
                 # No spoken acknowledgement: straight to listening so the
                 # user can issue the command immediately.
@@ -650,6 +678,11 @@ class VoiceSessionController:
                 logger.debug("History recording failed", exc_info=True)
 
         normalized = normalize_text(text)
+        # V11: a handoff-seeded utterance can begin with the wake
+        # phrase itself ("hello jarvis, open chrome"). Strip a leading
+        # wake variant so intent routing sees only the command; the
+        # raw transcript was already reported to history/UI above.
+        text, normalized = self._strip_wake_prefix(text, normalized)
 
         # Duplicate transcript suppression: identical text within a few
         # seconds is almost always an STT artefact, not a new command.
@@ -744,6 +777,47 @@ class VoiceSessionController:
         if len(norm.replace(" ", "")) <= 2:
             return True
         return False
+
+    def _strip_wake_prefix(
+        self, text: str, normalized: str
+    ) -> tuple[str, str]:
+        """Remove a leading wake phrase from a transcript.
+
+        Returns ``(route_text, route_norm)``. Only strips when real
+        command text follows the variant — a bare wake phrase is left
+        untouched so the wake-repeat path still handles it. Longest
+        variants match first so "hello jarvis" wins over "jarvis".
+        """
+        if not normalized:
+            return text, normalized
+        # normalize_text strips only TRAILING punctuation, so an
+        # interior comma ("hello jarvis, open chrome") survives in
+        # ``normalized``. Compare on depunctuated words; the routed
+        # norm is rebuilt depunctuated as well so downstream checks
+        # (exit phrase, wake variant, noise) see clean tokens.
+        words = [
+            w.strip(".,!?…;:\"'()") for w in normalized.split()
+        ]
+        words = [w for w in words if w]
+        for variant in sorted(
+            self._wake_variants, key=lambda v: len(v.split()),
+            reverse=True,
+        ):
+            vw = [
+                w.strip(".,!?…;:\"'()") for w in variant.split()
+            ]
+            vw = [w for w in vw if w]
+            if len(words) > len(vw) and words[: len(vw)] == vw:
+                raw_words = text.split()
+                route_text = " ".join(raw_words[len(vw):]).strip()
+                route_norm = " ".join(words[len(vw):])
+                if route_text:
+                    logger.info(
+                        "Wake prefix stripped from transcript: %r -> %r",
+                        text, route_text,
+                    )
+                    return route_text, route_norm
+        return text, normalized
 
     def _is_wake_variant(self, norm: str) -> bool:
         """Exact or fuzzy match against known wake phrases."""

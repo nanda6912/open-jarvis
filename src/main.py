@@ -397,6 +397,7 @@ def _run() -> int:
         NotificationController,
     )
     from src.controllers.power_manager import PowerManager
+    from src.controllers.browser_control import BrowserController
     from src.controllers.desktop_control import DesktopController
     from src.controllers.power_status_controller import (
         PowerStatusController,
@@ -479,6 +480,11 @@ def _run() -> int:
             power=PowerStatusController(),
             power_ops=PowerManager(),
             desktop=DesktopController(windows=app_windows),
+            browser=BrowserController(
+                windows=app_windows,
+                monitor=app_monitor,
+                launcher=app_launcher,
+            ),
             network=NetworkStatusController(),
             screenshot=ScreenshotController(),
             notifier=NotificationController(),

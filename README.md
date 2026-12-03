@@ -14,7 +14,7 @@ provides control without a main window.
 
 > **Status:** Windows 11 x64 only. Developed and physically verified on
 > a laptop with Intel array + Realtek headset microphones and two
-> monitors. See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md)
+> monitors. See [docs/project/known-limitations.md](docs/project/known-limitations.md)
 > for verification status of individual features.
 
 ## Features
@@ -38,7 +38,8 @@ provides control without a main window.
   lock, battery/network/screenshot/notification status, Windows power
   management (sleep/shutdown/restart with spoken confirmation and
   countdown cancellation), desktop/window controls (minimize, restore,
-  close, switch, virtual-desktop and snap), and fuzzy misheard-command
+  close, switch, virtual-desktop and snap), Chrome browser/tab
+  management and Google/YouTube web search, and fuzzy misheard-command
   recovery.
 - **Windows integration** — per-user Startup folder registration,
   single-instance named-mutex lock, system tray with status and
@@ -150,7 +151,7 @@ the runtime models directory (default `%LOCALAPPDATA%\VoiceOS\models\`):
 | TTS | `models\tts\` | `vits-piper-en_US-lessac-medium-int8` + `lexicon-en-us.txt` (release tag `tts-models`) |
 
 Exact URLs, required files and validation rules are documented in
-[docs/MODEL_SETUP.md](docs/MODEL_SETUP.md) and machine-readable in
+[docs/configuration/speech-models.md](docs/configuration/speech-models.md) and machine-readable in
 [config/model_manifest.json](config/model_manifest.json).
 `scripts\verify_installation.py` reports exactly which files are
 missing.
@@ -273,7 +274,23 @@ Say **"Hello Jarvis"**, then a command. Examples:
   ask or the armed 15-second countdown.
 - "Minimize this window." / "Switch to the next window." /
   "Move to the next desktop." / "Snap this window left."
+- "Open Google." / "Open YouTube." / "Open GitHub." /
+  "Open example.com." — opens the site in a new Chrome tab.
+- "Open a new tab." / "Close this tab." (asks for confirmation) /
+  "Reopen closed tab." / "Switch to next tab." / "Go to tab 3." /
+  "Refresh this page." / "Go back." / "Go forward." /
+  "Zoom in." / "Zoom out." / "Reset zoom."
+- "Search Google for Java collections." / "Search YouTube for Python
+  tutorials." / "Google Spring Boot tutorials." — opens results in a
+  new Chrome tab; "Search the web for X" and "Look up X online" work
+  the same way through the default browser.
 - "Goodbye Jarvis." — end the session early.
+
+Chrome tab commands launch Chrome when it is not running, reuse the
+existing window when it is, and only send browser shortcuts after
+verifying Chrome is the foreground application — shortcuts are never
+sent to another program. Closing the last tab follows Chrome's own
+window behavior; "reopen closed tab" uses Chrome's native restore.
 
 Intent parsing is rule-based and offline; ambiguous or weak matches
 produce a clarification question instead of executing. Destructive
@@ -286,17 +303,20 @@ actions require spoken confirmation.
 .\.venv\Scripts\python.exe -m pytest -q -m "not slow"
 ```
 
-The suite (~1200 tests) covers configuration, storage, state machine,
+The suite (~1450 tests) covers configuration, storage, state machine,
 single-instance, startup, tray/window, the full voice pipeline with
 recorded WAV fixtures (KWS → STT → intent → handler), monitor
 management, HUD behavior and diagnostics. Audio fixtures live in
 `tests/fixtures/`; hardware-specific recordings are kept for regression
-comparison. See [docs/TESTING.md](docs/TESTING.md).
+comparison. See [docs/development/testing.md](docs/development/testing.md).
 
-One known failure exists:
-`tests/test_live_reliability.py::TestRecordedCommandPipeline::test_fixture[hey_jarvis.wav]`
-— Moonshine transcribes the "hey jarvis" fixture as "Hage-arvis". This
-is a model limitation, tracked openly rather than masked.
+Known failures (10 at last full run — see
+[docs/development/testing.md](docs/development/testing.md) for details):
+seven in `tests/test_browser_control.py` (test-fixture API mismatch in
+the in-progress browser work), one STT fixture mishearing
+(`hey_jarvis.wav` → "Hage-arvis", a documented model limitation), and
+two microphone standby-handover regressions. All are tracked openly
+rather than masked.
 
 `scripts/` additionally contains benchmark and diagnostic utilities
 (`benchmark_kws.py`, `benchmark_stt.py`, `benchmark_v105_models.py`,
@@ -334,23 +354,23 @@ manual/hardware validation scripts (`test_v*.py`,
   expose panel type).
 - HUD topmost-over-Chrome behavior and click-through/dragging have
   only partial physical validation — see
-  [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) for the exact
+  [docs/project/known-limitations.md](docs/project/known-limitations.md) for the exact
   verification status of each feature.
 - Model files are not distributed; ~1.5 GB must be installed manually.
 
 ## Development
 
-See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for environment setup,
+See [docs/development/development-setup.md](docs/development/development-setup.md) for environment setup,
 running from source, debugging, adding command handlers and adding
 hardware support. Architecture details:
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Configuration reference:
-[docs/CONFIGURATION.md](docs/CONFIGURATION.md). Portability notes:
-[docs/PORTABLE_INSTALLATION.md](docs/PORTABLE_INSTALLATION.md).
+[docs/architecture/overview.md](docs/architecture/overview.md). Configuration reference:
+[docs/reference/configuration-reference.md](docs/reference/configuration-reference.md). Portability notes:
+[docs/configuration/environment-variables.md](docs/configuration/environment-variables.md).
 
 ## License
 
 No license file is included yet — the repository owner must choose a
 license before publication (see
-[docs/REPOSITORY_CLEANUP_REPORT.md](docs/REPOSITORY_CLEANUP_REPORT.md)).
+[docs/project/archive/REPOSITORY_CLEANUP_REPORT.md](docs/project/archive/REPOSITORY_CLEANUP_REPORT.md)).
 Bundled speech models carry their own upstream licenses (sherpa-onnx /
-k2-fsa, Moonshine, Piper voices); see [docs/MODEL_SETUP.md](docs/MODEL_SETUP.md).
+k2-fsa, Moonshine, Piper voices); see [docs/configuration/speech-models.md](docs/configuration/speech-models.md).

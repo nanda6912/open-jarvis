@@ -456,6 +456,31 @@ class WakeWordDetectionService:
                 # V10.7.5: fresh rescore buffer for the new window.
                 self._window_audio.clear()
                 self._window_audio_samples = 0
+                # V11: refresh the live KWS stream at speech onset.
+                # sherpa-onnx keyword-spotter decode alignment is
+                # position-sensitive: audio accumulated since boot can
+                # sit in a dead zone where the same phrase never emits
+                # (measured ~40% miss across phrase placements on
+                # recorded fixtures; rescore anchors recover it ~2 s
+                # later). A fresh stream at window open puts each
+                # utterance on a clean, consistent alignment — verified
+                # 20/20 detections vs 12/20 on the continuous stream.
+                # Runs before engine.process() for this frame, so the
+                # opening frame itself lands on the fresh stream.
+                try:
+                    self._engine.reset()
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "KWS stream reset on activity open failed",
+                        exc_info=True,
+                    )
+                self._kws_log(
+                    "KWS_STREAM_RESET",
+                    window_id=self._activity_seq,
+                    window_uid=self._window_uid(self._activity_seq),
+                    generation=self._generation,
+                    reason="activity_open",
+                )
                 self._kws_log(
                     "KWS_ACTIVITY_OPEN",
                     window_id=self._activity_seq,
@@ -1788,11 +1813,17 @@ class WakeWordDetectionService:
         if now - self._last_stats_log >= self._stats_log_interval:
             self._last_stats_log = now
             s = self.stats()
+            # V11: report the rolling 1 s window aggregates, not just
+            # the last frame's instantaneous level — a single silent
+            # frame between words used to print kws_rms=0.0000 while
+            # the window actually carried speech-level energy.
+            win = s.get("window") or {}
             logger.info(
                 "Pipeline stats: captured=%s queued=%s(depth=%s) "
                 "dropped=%s processed=%s rms=%.4f peak=%.3f "
                 "max_rms=%.4f signal=%s clipped=%s detections=%s "
-                "kws_rms=%.4f kws_peak=%.3f ch_rms=%s sel_ch=%s",
+                "kws_rms=%.4f(last=%.4f win_max=%.4f win_mean=%.4f) "
+                "kws_peak=%.3f ch_rms=%s sel_ch=%s",
                 s.get("frames_captured"),
                 s.get("frames_queued"),
                 s.get("queue_depth", "?"),
@@ -1805,6 +1836,9 @@ class WakeWordDetectionService:
                 s.get("clipped_frames"),
                 s.get("detections"),
                 s.get("kws_input_rms") or 0.0,
+                s.get("kws_input_rms") or 0.0,
+                win.get("kws_rms_max") or 0.0,
+                win.get("kws_rms_mean") or 0.0,
                 s.get("kws_input_peak") or 0.0,
                 s.get("channel_rms"),
                 s.get("selected_channel"),

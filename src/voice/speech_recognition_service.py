@@ -220,8 +220,15 @@ class SpeechRecognitionService:
         }
 
     # ------------------------------------------------------------------
-    def start(self) -> None:
-        """Start the recognition worker (idempotent)."""
+    def start(self, prime_audio: Optional[np.ndarray] = None) -> None:
+        """Start the recognition worker (idempotent).
+
+        ``prime_audio`` (V11): optional 16 kHz float32 mono audio
+        captured just before activation — the wake->command handoff.
+        It is segmented to the last clear speech region and seeded as
+        the first utterance so speech spoken between wake detection
+        and LISTENING is not lost.
+        """
         if self.is_running:
             return
         self._run_generation += 1
@@ -234,6 +241,8 @@ class SpeechRecognitionService:
         self._effective_threshold = self._speech_threshold
         self._session_frames = 0
         self._session_started_monotonic = time.monotonic()
+        if prime_audio is not None:
+            self._prime_utterance(prime_audio)
         generation = self._run_generation
         stop_event = self._run_stop
         self._thread = threading.Thread(
@@ -439,6 +448,121 @@ class SpeechRecognitionService:
             "rms_mean": round(sum(vals) / len(vals), 5),
             "rms_median": round(vals[len(vals) // 2], 5),
         }
+
+    # ------------------------------------------------------------------
+    # V11 wake->command handoff: pre-activation audio seeding
+    # ------------------------------------------------------------------
+    _SEED_MAX_SECONDS = 3.5
+    _SEED_GAP_SECONDS = 0.4
+    _SEED_MARGIN_SECONDS = 0.2
+    _SEED_TRAIL_SECONDS = 0.2
+
+    def _segment_seed(self, audio: np.ndarray) -> Optional[np.ndarray]:
+        """Trim pre-activation audio to the final speech region.
+
+        Scans 100 ms hops: the seed starts just after the last silence
+        gap (>= ``_SEED_GAP_SECONDS`` below the speech threshold) that
+        precedes the final voiced run — this drops the wake phrase
+        itself when the user paused after it, and drops unrelated
+        pre-wake speech. When no qualifying gap exists (continuous
+        "hello jarvis, open chrome"), the newest ``_SEED_MAX_SECONDS``
+        are kept and the transcript-level wake-prefix strip handles
+        the wake words. Returns None when no voiced audio remains.
+        """
+        hop = int(SAMPLE_RATE * 0.1)
+        n = int(audio.size)
+        if n < hop:
+            return None
+        # Gate at the adaptive-VAD floor, not the configured ceiling:
+        # quiet-array speech (~0.005 RMS) sits below speech_threshold
+        # but is still valid command audio. Anything quieter would be
+        # rejected by the VAD anyway, so it cannot be a real command.
+        gate = max(self._vad_floor, 1e-4)
+        gap_hops = max(1, int(round(self._SEED_GAP_SECONDS / 0.1)))
+        rms: list[float] = []
+        for off in range(0, n - hop + 1, hop):
+            seg = audio[off : off + hop]
+            rms.append(float(np.sqrt(np.mean(seg * seg))))
+        # Hop index where the FINAL voiced run begins: the last voiced
+        # hop preceded by >= gap_hops consecutive quiet hops.
+        seed_hop = 0
+        quiet_run = 0
+        for i, v in enumerate(rms):
+            if v < gate:
+                quiet_run += 1
+                continue
+            if quiet_run >= gap_hops:
+                seed_hop = i
+            quiet_run = 0
+        margin = int(self._SEED_MARGIN_SECONDS * SAMPLE_RATE)
+        start = max(0, seed_hop * hop - margin)
+        # Bound the seed to the newest _SEED_MAX_SECONDS.
+        max_n = int(self._SEED_MAX_SECONDS * SAMPLE_RATE)
+        if n - start > max_n:
+            start = n - max_n
+        seed = audio[start:]
+        # Trim trailing silence: end just after the last voiced hop.
+        seed_rms: list[float] = []
+        m = int(seed.size)
+        for off in range(0, m - hop + 1, hop):
+            seg = seed[off : off + hop]
+            seed_rms.append(float(np.sqrt(np.mean(seg * seg))))
+        last_voiced = -1
+        for i, v in enumerate(seed_rms):
+            if v >= gate:
+                last_voiced = i
+        if last_voiced < 0:
+            return None
+        end = min(
+            seed.size,
+            (last_voiced + 1) * hop
+            + int(self._SEED_TRAIL_SECONDS * SAMPLE_RATE),
+        )
+        trimmed = seed[:end]
+        if trimmed.size < int(0.2 * SAMPLE_RATE):
+            return None
+        return trimmed.astype(np.float32, copy=False)
+
+    def _prime_utterance(self, audio: np.ndarray) -> None:
+        """Seed the first utterance with pre-activation audio.
+
+        Called from ``start()`` before the worker thread launches, so
+        no locking is required. The seeded samples bypass the live VAD
+        (they were already validated as speech by the segmentation
+        gate); subsequent live frames continue the same utterance, so
+        a command spoken across the activation boundary is captured
+        whole. ``_last_voiced`` is set to now so the silence hangover
+        measures from activation, not from the seed's tail.
+        """
+        samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+        seed = self._segment_seed(samples)
+        if seed is None or seed.size == 0:
+            return
+        duration = seed.size / SAMPLE_RATE
+        hop = int(SAMPLE_RATE * 0.1)
+        voiced = 0
+        rms_vals: list[float] = []
+        gate = max(self._vad_floor, 1e-4)
+        for off in range(0, seed.size - hop + 1, hop):
+            seg = seed[off : off + hop]
+            r = float(np.sqrt(np.mean(seg * seg)))
+            rms_vals.append(r)
+            if r >= gate:
+                voiced += 1
+        now = time.monotonic()
+        self._collecting = True
+        self._utterance = [seed]
+        self._utterance_samples = int(seed.size)
+        self._utterance_voiced = voiced
+        self._utt_rms = rms_vals or [0.0]
+        self._speech_started = now - duration
+        self._last_voiced = now
+        logger.info(
+            "STT primed with %.2fs of pre-activation audio "
+            "(voiced_hops=%d)",
+            duration, voiced,
+        )
+        self._emit_activity(True)
 
     def _reset_utterance(self) -> None:
         with self._lock:

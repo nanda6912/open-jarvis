@@ -268,6 +268,149 @@ def _extract_web_search(text: str, match=None) -> dict:
     return {"query": _strip_filler(t), "engine": engine}
 
 
+# ----------------------------------------------------------------------
+# Browser/site intents (Chrome tab management + website opening)
+# ----------------------------------------------------------------------
+# Well-known sites Jarvis can open by name. "history"/"downloads" are
+# Chrome-internal pages and are only reachable via the explicit
+# "chrome/browser history|downloads" phrasing — never bare "downloads"
+# (that stays the Downloads folder).
+# Well-known sites Jarvis can open by name. "history"/"downloads"
+# are Chrome-internal pages; the explicit "chrome/browser history|
+# downloads" phrasings map to the same keys. Bare "downloads" now
+# means the browser page — the Downloads *folder* stays reachable
+# via "open downloads folder".
+_BROWSER_SITES = (
+    "google maps", "chrome history", "browser history",
+    "chrome downloads", "browser downloads", "stack overflow",
+    "google", "youtube", "github", "wikipedia", "gmail", "maps",
+    "history", "downloads",
+)
+_BROWSER_SITE_RE = "|".join(
+    sorted((re.escape(s) for s in _BROWSER_SITES), key=len,
+           reverse=True)
+)
+# File extensions that must never be read as domain TLDs — "open
+# resume.pdf"/"open report.docx" stay file commands, not websites.
+_FILE_TLDS = (
+    "pdf", "doc", "docx", "txt", "rtf", "odt", "pages",
+    "jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "tif", "tiff",
+    "mp3", "mp4", "wav", "avi", "mkv", "mov", "wmv", "flv", "webm",
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
+    "exe", "msi", "dll", "dmg", "iso", "img",
+    "csv", "tsv", "xls", "xlsx", "ppt", "pptx", "ods", "odp",
+    "py", "js", "jsx", "ts", "tsx", "html", "htm", "css", "json",
+    "xml", "yaml", "yml", "ini", "cfg", "log", "md", "ai", "ps",
+)
+_TLD = r"(?!" + "|".join(_FILE_TLDS) + r"\b)[a-z]{2,}"
+# A website destination: a full http(s) URL, spoken "dot" notation,
+# localhost/a literal IP with optional port, or any dotted domain
+# (any TLD, subdomains allowed) with optional port/path/query.
+_DOMAIN_RE = (
+    r"https?://\S+"
+    r"|(?:[a-z0-9][a-z0-9-]*\s+dot\s+)+" + _TLD +
+    r"|(?:localhost|127\.0\.0\.1)(?::\d{1,5})?(?:/\S*)?"
+    r"|(?:[a-z0-9][a-z0-9-]*\.)+" + _TLD +
+    r"(?::\d{1,5})?(?:[/?#]\S*)?"
+)
+_BROWSER_TAIL_RE = (
+    r"(?:\s+(?:in|on|into|using|through)\s+(?:a\s+|the\s+|my\s+)?"
+    r"(?:new\s+)?(?:chrome\s+|browser\s+)?(?:tab|tabs|window|browser|"
+    r"chrome))?"
+)
+
+
+def _extract_website(text: str, match=None) -> dict:
+    """Entities for OPEN_WEBSITE: canonical site key or a URL.
+
+    Site phrases map to fixed homepage URLs in the handler. Anything
+    else is kept as a raw ``url`` destination — domains (any TLD,
+    subdomains, ports, paths), full ``http(s)://`` URLs, localhost
+    addresses and spoken "dot" notation — and is normalized and
+    validated downstream by ``normalize_url``.
+    """
+    t = (text or "").strip()
+    site = ""
+    url = ""
+    # Prefer an explicit capture group when the regex provides one.
+    groups = [g for g in (match.groups() if match else ()) if g]
+    candidate = groups[-1] if groups else t
+    low = re.sub(r"\s+", " ", candidate.strip().lower())
+    # Chrome-internal pages need their qualifier removed for the key.
+    for phrase, key in (
+        ("google maps", "maps"),
+        ("chrome history", "history"), ("browser history", "history"),
+        ("chrome downloads", "downloads"),
+        ("browser downloads", "downloads"),
+    ):
+        if low == phrase or low.startswith(phrase + " "):
+            site = key
+            break
+    else:
+        for name in _BROWSER_SITES:
+            if low == name:
+                site = name
+                break
+    if not site:
+        # Raw destination: preserve case (URL paths are
+        # case-sensitive), convert spoken "dot" separators and drop
+        # surrounding punctuation. Validation happens in the handler.
+        frag = candidate.strip().strip(".,!?")
+        frag = re.sub(r"\s+dot\s+", ".", frag, flags=re.I)
+        frag = frag.strip()
+        if frag:
+            url = frag
+    if site in ("google maps",):
+        site = "maps"
+    if site in ("chrome history", "browser history"):
+        site = "history"
+    if site in ("chrome downloads", "browser downloads"):
+        site = "downloads"
+    if not site and not url:
+        # Last resort: the whole utterance minus leading scaffolding.
+        frag = re.sub(
+            r"^(?:please\s+)?(?:can you\s+|could you\s+)?"
+            r"(?:open|visit|browse|go\s+to|take\s+me\s+to)\s+",
+            "",
+            t,
+            flags=re.I,
+        )
+        frag = re.sub(r"\s+dot\s+", ".", frag, flags=re.I)
+        frag = frag.strip(" .!?,")
+        if frag:
+            url = frag
+    return {"site": site, "url": url}
+
+
+_TAB_NUMBERS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+    "1st": 1, "2nd": 2, "3rd": 3, "4th": 4, "5th": 5,
+    "6th": 6, "7th": 7, "8th": 8, "9th": 9, "10th": 10,
+}
+_TAB_NUM_RE = "|".join(
+    sorted(_TAB_NUMBERS, key=len, reverse=True)
+)
+
+
+def _extract_tab_number(text: str, match=None) -> dict:
+    """Entities for SWITCH_TO_TAB: a validated tab index."""
+    raw = ""
+    if match is not None and match.groups():
+        raw = next((g for g in match.groups() if g), "")
+    if not raw:
+        m = re.search(rf"\b(\d+|{_TAB_NUM_RE})\b", text or "", re.I)
+        raw = m.group(1) if m else ""
+    raw = (raw or "").strip().lower()
+    try:
+        number = int(raw)
+    except ValueError:
+        number = _TAB_NUMBERS.get(raw)
+    return {"tab": number}
+
+
 def _extract_search_query(text: str) -> str:
     """Extract the query from a file-search utterance."""
     t = text.strip().strip(".!?,")
@@ -880,6 +1023,159 @@ class RuleBasedIntentRecognizer:
                 ),
                 "DECREASE_VOLUME",
                 lambda t, m: {"amount": _extract_adjust_amount(t)},
+            ),
+            # 3a. Browser/site intents — Chrome tab management, page
+            #     navigation, zoom and named-site opening. These must
+            #     precede SEARCH_WEB/SEARCH_FILES and every
+            #     open/close/switch app rule so "open a new tab",
+            #     "close this tab", "switch to tab 3" and "open
+            #     github" are never read as application, file or web
+            #     searches. "Open Google Chrome" stays an app command
+            #     (negative lookahead below).
+            (
+                re.compile(
+                    r"\b(?:open|create|add|make)\s+"
+                    r"(?:(?:a|an|another)\s+)?new\s+tabs?"
+                    r"(?:\s+(?:please|now|for\s+me))*"
+                    r"\s*[.!?]*\s*$|"
+                    r"^\s*(?:please\s+)?new\s+tabs?"
+                    r"(?:\s+(?:please|now))*\s*[.!?]*\s*$",
+                    re.I,
+                ),
+                "OPEN_NEW_TAB",
+                None,
+            ),
+            (
+                re.compile(
+                    r"\bclose\s+(?:the\s+|this\s+|that\s+|my\s+|"
+                    r"current\s+|active\s+)*tabs?"
+                    r"(?:\s+(?:please|now|for\s+me))*"
+                    r"\s*[.!?]*\s*$",
+                    re.I,
+                ),
+                "CLOSE_TAB",
+                None,
+            ),
+            (
+                re.compile(
+                    r"\b(?:reopen|restore|bring\s+back|undo)\b"
+                    r"[^.!?]*\bclosed\s+tabs?\b|"
+                    r"\bundo\s+(?:the\s+|a\s+)?close\s+tabs?\b|"
+                    r"\breopen\s+(?:the\s+|a\s+|last\s+)?closed\s+tabs?\b",
+                    re.I,
+                ),
+                "REOPEN_CLOSED_TAB",
+                None,
+            ),
+            (
+                re.compile(
+                    r"\b(?:switch|change|cycle|go|move|jump)\s+to\s+"
+                    r"(?:the\s+|my\s+)?next\s+tabs?\b|"
+                    r"^\s*(?:please\s+)?next\s+tabs?"
+                    r"(?:\s+(?:please|now))*\s*[.!?]*\s*$",
+                    re.I,
+                ),
+                "NEXT_TAB",
+                None,
+            ),
+            (
+                re.compile(
+                    r"\b(?:switch|change|cycle|go|move|jump)\s+to\s+"
+                    r"(?:the\s+|my\s+)?(?:previous|prev)\s+tabs?\b|"
+                    r"^\s*(?:please\s+)?(?:previous|prev)\s+tabs?"
+                    r"(?:\s+(?:please|now))*\s*[.!?]*\s*$",
+                    re.I,
+                ),
+                "PREVIOUS_TAB",
+                None,
+            ),
+            (
+                re.compile(
+                    r"\b(?:go\s+to|switch\s+to|jump\s+to|open|select|"
+                    r"activate|focus)\s+tab\s+"
+                    rf"(\d+|{_TAB_NUM_RE})\b",
+                    re.I,
+                ),
+                "SWITCH_TO_TAB",
+                _extract_tab_number,
+            ),
+            (
+                re.compile(
+                    r"^\s*(?:please\s+|hey\s+)?go\s+back"
+                    r"\s*[.!?]*\s*$|"
+                    r"\bgo\s+back\s+(?:to\s+)?(?:the\s+|my\s+)?"
+                    r"(?:previous\s+)?(?:page|tab|site|website|browser)\b|"
+                    r"\bnavigate\s+back\b|\bbrowser\s+back\b|"
+                    r"\bback\s+(?:page|tab)\b",
+                    re.I,
+                ),
+                "NAVIGATE_BACK",
+                None,
+            ),
+            (
+                re.compile(
+                    r"^\s*(?:please\s+|hey\s+)?go\s+forward"
+                    r"\s*[.!?]*\s*$|"
+                    r"\bgo\s+forward\s+(?:to\s+)?(?:the\s+|my\s+)?"
+                    r"(?:next\s+)?(?:page|tab|site|website|browser)\b|"
+                    r"\bnavigate\s+forward\b|\bbrowser\s+forward\b|"
+                    r"\bforward\s+(?:page|tab)\b",
+                    re.I,
+                ),
+                "NAVIGATE_FORWARD",
+                None,
+            ),
+            (
+                re.compile(
+                    r"\brefresh\b[^.!?]*"
+                    r"\b(?:page|tab|browser|chrome|site|website)\b|"
+                    r"\breload\b[^.!?]*"
+                    r"\b(?:page|tab|browser|chrome)\b|"
+                    r"^\s*(?:please\s+)?refresh\s+"
+                    r"(?:this\s+|the\s+|my\s+)?(?:page|tab)"
+                    r"(?:\s+(?:please|now))*\s*[.!?]*\s*$",
+                    re.I,
+                ),
+                "REFRESH_PAGE",
+                None,
+            ),
+            (
+                re.compile(r"\bzoom\s+in\b", re.I),
+                "ZOOM_IN",
+                None,
+            ),
+            (
+                re.compile(r"\bzoom\s+out\b", re.I),
+                "ZOOM_OUT",
+                None,
+            ),
+            (
+                re.compile(
+                    r"\b(?:reset|actual|default)\s+zoom\b|"
+                    r"\bzoom\s+(?:reset|normal|to\s+(?:actual|100\s*%))\b",
+                    re.I,
+                ),
+                "RESET_ZOOM",
+                None,
+            ),
+            (
+                re.compile(
+                    r"\b(?:open|visit|browse|go\s+to|take\s+me\s+to)\s+"
+                    r"(?:(?:a|an|another)\s+)?new\s+tab\s+"
+                    r"(?:with\s+|for\s+|to\s+)?"
+                    r"(?=(?:" + _BROWSER_SITE_RE + r"|" + _DOMAIN_RE + r"))"
+                    r"(" + _BROWSER_SITE_RE + r"|" + _DOMAIN_RE + r")"
+                    + _BROWSER_TAIL_RE +
+                    r"(?:\s+(?:please|now|for\s+me))*\s*[.!?]*\s*$|"
+                    r"\b(?:open|visit|browse|go\s+to|take\s+me\s+to)\s+"
+                    r"(?:(?:the\s+|my\s+|a\s+|an\s+)?)?"
+                    r"(" + _BROWSER_SITE_RE + r"|" + _DOMAIN_RE + r")"
+                    + _BROWSER_TAIL_RE +
+                    r"(?:\s+(?:please|now|for\s+me))*\s*[.!?]*\s*$",
+                    re.I,
+                ),
+                "OPEN_WEBSITE",
+                _extract_website,
             ),
             # 3b. "Find <CapitalizedName>" is an app lookup, not a file
             #     search — unless the utterance carries file/folder

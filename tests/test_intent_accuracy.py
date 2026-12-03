@@ -35,9 +35,11 @@ INTENT_CASES = [
     ("Open the Desktop folder", "OPEN_FOLDER", {"folder": "desktop"}),
     ("Open Desktop folder", "OPEN_FOLDER", {"folder": "desktop"}),
     ("Open downloads folder", "OPEN_FOLDER", {"folder": "downloads"}),
-    ("Open downloads", "OPEN_FOLDER", {"folder": "downloads"}),
-    ("Open the downloads please", "OPEN_FOLDER",
-     {"folder": "downloads"}),
+    # Bare "downloads"/"history" are Chrome internal pages now; the
+    # Downloads *folder* requires the explicit "folder" keyword.
+    ("Open downloads", "OPEN_WEBSITE", {"site": "downloads"}),
+    ("Open the downloads please", "OPEN_WEBSITE",
+     {"site": "downloads"}),
     ("Open Smart Parking System folder", "OPEN_FOLDER",
      {"folder": "smart parking system"}),
     ("Open the Jarvis project folder", "OPEN_FOLDER",

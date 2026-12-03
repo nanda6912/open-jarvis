@@ -120,6 +120,17 @@ class AudioCaptureService:
         # replaced or closed PortAudio stream can be recognised as
         # stale and dropped instead of feeding the shared queue.
         self._stream_generation = 0
+        # V11 wake->command handoff: bounded ring of the most recent
+        # captured frames (post-resample mono, same arrays that enter
+        # the frame queue). The queue is flushed on session activation
+        # and its consumer switches from KWS to STT, so audio captured
+        # between wake detection and STT start would otherwise be
+        # lost. This ring lets the session seed STT with the post-wake
+        # speech instead. ~4 s of 16 kHz float32 ≈ 256 kB, in-memory
+        # only, cleared on stream start/stop.
+        self._handoff_ring: deque = deque()
+        self._handoff_samples = 0
+        self._handoff_max_samples = int(4.0 * self._target_rate)
 
     # RMS above which a frame counts as carrying signal (not silence).
     SIGNAL_RMS = 0.005
@@ -283,6 +294,9 @@ class AudioCaptureService:
             self._channel_switch_count = 0
             self._stream_started_monotonic = time.monotonic()
             self._prev_callback_monotonic = 0.0
+            # New stream/device: audio captured before this point must
+            # never be handed to a future STT session.
+            self.clear_handoff_audio()
             # Reset per-stream liveness baselines: a stale
             # last_callback_monotonic from the previous stream would
             # either mask a fresh stall or fake an instant one.
@@ -312,6 +326,7 @@ class AudioCaptureService:
                 logger.exception("Error closing audio stream")
             logger.info("Audio capture stopped")
         self._drain_queue()
+        self.clear_handoff_audio()
 
     def pause(self) -> None:
         """Discard incoming frames without closing the stream."""
@@ -386,6 +401,9 @@ class AudioCaptureService:
                 for t, s in list(self._status_events)[-5:]
             ],
             "input_channels": self._stream_channels or None,
+            "handoff_buffer_seconds": round(
+                self._handoff_samples / float(self._target_rate), 2
+            ),
             "selected_channel": (
                 self._selected_channel
                 if self._stream_channels > 1 else None
@@ -453,6 +471,33 @@ class AudioCaptureService:
         before = self._queue.qsize()
         self._drain_queue()
         self.frames_flushed += before
+
+    def handoff_audio(self, max_seconds: Optional[float] = None) -> Optional[np.ndarray]:
+        """Return the most recent captured audio for wake->STT handoff.
+
+        Concatenates the bounded ring of frames captured while the
+        stream was unpaused (up to ``_handoff_max_samples``, ~4 s).
+        ``max_seconds`` trims the result to its newest tail. Returns
+        None when the ring is empty. The returned array is a copy —
+        callers may retain it freely.
+        """
+        if not self._handoff_ring:
+            return None
+        frames = list(self._handoff_ring)
+        if max_seconds is not None:
+            limit = int(max_seconds * self._target_rate)
+            total = sum(int(f.size) for f in frames)
+            while frames and total > limit:
+                total -= int(frames[0].size)
+                frames.pop(0)
+        if not frames:
+            return None
+        return np.concatenate(frames).astype(np.float32, copy=True)
+
+    def clear_handoff_audio(self) -> None:
+        """Drop all buffered handoff audio (stream/device changes)."""
+        self._handoff_ring.clear()
+        self._handoff_samples = 0
 
     def _drain_queue(self) -> None:
         while True:
@@ -576,6 +621,19 @@ class AudioCaptureService:
                 if peak >= self.CLIP_PEAK:
                     self.clipped_frames += 1
             self.last_frame_monotonic = time.monotonic()
+            # V11: record every unpaused frame into the bounded
+            # handoff ring BEFORE the queue attempt — frames dropped
+            # by a full queue are still valid captured audio for the
+            # wake->STT handoff.
+            if mono.size:
+                self._handoff_ring.append(mono)
+                self._handoff_samples += int(mono.size)
+                while (
+                    self._handoff_samples > self._handoff_max_samples
+                    and self._handoff_ring
+                ):
+                    old = self._handoff_ring.popleft()
+                    self._handoff_samples -= int(old.size)
             try:
                 self._queue.put_nowait(mono)
                 self.frames_queued += 1

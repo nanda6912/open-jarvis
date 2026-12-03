@@ -592,7 +592,11 @@ class TestP2Intents:
     def test_existing_intents_unaffected(self, rec):
         assert rec.recognize("Turn the volume up.").name == \
             "INCREASE_VOLUME"
-        assert rec.recognize("Open Downloads.").name == "OPEN_FOLDER"
+        # Bare "downloads" is the Chrome downloads page; the folder
+        # requires the explicit "folder" keyword.
+        assert rec.recognize("Open Downloads.").name == "OPEN_WEBSITE"
+        assert rec.recognize("Open Downloads folder.").name == \
+            "OPEN_FOLDER"
         assert rec.recognize("Goodbye Jarvis").name == "END_SESSION"
         # V10.5: explicit web scope routes to SEARCH_WEB, never a local
         # file search (was SEARCH_FILES before the routing fix).
